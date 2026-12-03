@@ -146,7 +146,7 @@ Tell the user:
 
 **Goal:** the numeric Telegram user ID of every person who may control the TV.
 
-Each person opens [@userinfobot](https://t.me/userinfobot) in Telegram and presses **Start**; it replies
+Each person opens [@getmyidx_bot](https://t.me/getmyidx_bot) in Telegram and presses **Start**; it replies
 with their ID — a number like `123456789`.
 
 **Check:** you have one or more numeric IDs. These IDs are not secret; the user may share them.
