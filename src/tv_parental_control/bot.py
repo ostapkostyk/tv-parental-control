@@ -1,0 +1,492 @@
+"""Telegram bot: one pinned control panel per chat that is edited in place."""
+
+from __future__ import annotations
+
+import asyncio
+import contextlib
+import html
+import logging
+import re
+from datetime import datetime, timedelta
+
+from aiogram import Bot, Dispatcher, F, Router
+from aiogram.client.default import DefaultBotProperties
+from aiogram.enums import ParseMode
+from aiogram.exceptions import TelegramAPIError, TelegramBadRequest, TelegramForbiddenError
+from aiogram.filters import Command, CommandStart
+from aiogram.fsm.context import FSMContext
+from aiogram.fsm.state import State, StatesGroup
+from aiogram.fsm.storage.memory import MemoryStorage
+from aiogram.types import (
+    BotCommand,
+    CallbackQuery,
+    InlineKeyboardButton,
+    InlineKeyboardMarkup,
+    Message,
+)
+from androidtvremote2 import CannotConnect, ConnectionClosed, InvalidAuth
+
+from .i18n import Texts
+from .policy import Decision, Reason
+from .schedule import ScheduleParseError, TimeWindow, format_time, parse_window
+from .service import BlockOutcome, Service
+from .tv import TvStatus
+
+LOGGER = logging.getLogger(__name__)
+
+PAIRING_CODE_TIMEOUT = 180  # seconds
+_PAIRING_CODE_RE = re.compile(r"^[0-9A-F]{6}$")
+
+VIEW_MAIN = "main"
+VIEW_SETTINGS = "settings"
+
+
+class ScheduleInput(StatesGroup):
+    waiting = State()
+
+
+class PairingInput(StatesGroup):
+    confirm = State()
+    code = State()
+
+
+def _button(text: str, data: str) -> InlineKeyboardButton:
+    return InlineKeyboardButton(text=text, callback_data=data)
+
+
+class ControlBot:
+    def __init__(self, service: Service, texts: Texts) -> None:
+        self.service = service
+        self.t = texts
+        config = service.config
+        self.bot = Bot(config.bot_token, default=DefaultBotProperties(parse_mode=ParseMode.HTML))
+        self.dp = Dispatcher(storage=MemoryStorage())
+        self._views: dict[int, str] = {}
+        self._update_lock = asyncio.Lock()
+        self._pairing_timeouts: dict[int, asyncio.Task[None]] = {}
+        self._alerts: dict[int, list[int]] = {}
+        self._register(config.allowed_users)
+
+    # ================================================================ setup
+
+    def _register(self, allowed: frozenset[int]) -> None:
+        # Telegram's "pinned a message" service notices come from the bot itself.
+        self.dp.message.register(self._on_pinned_notice, F.pinned_message, F.chat.id.in_(allowed))
+
+        router = Router(name="owners")
+        # Anyone not in TELEGRAM_ALLOWED_USERS is ignored silently.
+        router.message.filter(F.from_user.id.in_(allowed))
+        router.callback_query.filter(F.from_user.id.in_(allowed))
+
+        router.message.register(self._on_menu, CommandStart())
+        router.message.register(self._on_menu, Command("menu"))
+        router.message.register(self._on_schedule_text, ScheduleInput.waiting)
+        router.message.register(self._on_pairing_code, PairingInput.code)
+        router.message.register(self._on_stray_message, PairingInput.confirm)
+
+        cb = router.callback_query
+        cb.register(self._cb_refresh, F.data == "p:refresh")
+        cb.register(self._cb_allow, F.data == "p:allow")
+        cb.register(self._cb_block, F.data == "p:block")
+        cb.register(self._cb_allow_for, F.data.startswith("p:for:"))
+        cb.register(self._cb_settings, F.data == "p:settings")
+        cb.register(self._cb_back, F.data == "p:back")
+        cb.register(self._cb_schedule_edit, F.data == "s:edit")
+        cb.register(self._cb_schedule_clear, F.data == "s:clear")
+        cb.register(self._cb_schedule_save, F.data == "s:save", ScheduleInput.waiting)
+        cb.register(self._cb_pair_start, F.data == "pair:start")
+        cb.register(self._cb_pair_yes, F.data == "pair:yes", PairingInput.confirm)
+        cb.register(self._cb_cancel, F.data == "in:cancel")
+        cb.register(self._cb_dismiss, F.data == "dismiss")
+        cb.register(self._cb_expired)  # buttons of a finished dialog
+        self.dp.include_router(router)
+
+    async def run(self) -> None:
+        self.service.on_update = self.update_panels
+        self.service.on_pairing_lost = self._alert_pairing_lost
+        await self.bot.set_my_commands([BotCommand(command="menu", description=self.t("cmd_menu"))])
+        service_task = asyncio.create_task(self.service.run(), name="service")
+        try:
+            await self.dp.start_polling(self.bot, handle_signals=False)
+        finally:
+            service_task.cancel()
+            with contextlib.suppress(asyncio.CancelledError):
+                await service_task
+            await self.bot.session.close()
+
+    # ============================================================ rendering
+
+    def _when(self, moment: datetime) -> str:
+        local = moment.astimezone(self.service.config.timezone)
+        today = self.service.now().date()
+        clock = format_time(local)
+        if local.date() == today:
+            return self.t("when_today", time=clock)
+        if local.date() == today + timedelta(days=1):
+            return self.t("when_tomorrow", time=clock)
+        return self.t("when_date", date=local.strftime("%d.%m"), time=clock)
+
+    def _schedule_text(self, window: TimeWindow | None) -> str:
+        if window is None:
+            return self.t("schedule_none")
+        key = "schedule_window_overnight" if window.crosses_midnight else "schedule_window"
+        return self.t(key, window=window.format())
+
+    def _mode_text(self, decision: Decision) -> str:
+        until = self._when(decision.until) if decision.until else ""
+        return self.t(f"mode_{decision.reason.value}", until=until)
+
+    def _tv_text(self) -> str:
+        status = self.service.tv_status
+        return self.t(
+            {
+                TvStatus.ON: "tv_on",
+                TvStatus.OFF: "tv_off",
+                TvStatus.UNREACHABLE: "tv_unreachable",
+                TvStatus.NOT_PAIRED: "tv_not_paired",
+                TvStatus.PAIRING_LOST: "tv_pairing_lost",
+                TvStatus.PAIRING: "tv_pairing",
+            }[status]
+        )
+
+    def render_main(self) -> tuple[str, InlineKeyboardMarkup]:
+        decision = self.service.decision()
+        lines = [
+            self.t("panel_title"),
+            "",
+            f"<b>{self.t('label_mode')}:</b> {self._mode_text(decision)}",
+            f"<b>{self.t('label_schedule')}:</b> {self._schedule_text(self.service.schedule)}",
+        ]
+        if decision.until is not None and decision.reason is not Reason.ALWAYS:
+            key = "next_allowed" if decision.then_allowed else "next_blocked"
+            lines.append(f"<b>{self.t('label_next')}:</b> {self.t(key, when=self._when(decision.until))}")
+        lines.append(f"<b>{self.t('label_tv')}:</b> {self._tv_text()}")
+
+        durations = [
+            _button(self.t("btn_allow_for", duration=self.t.duration(m)), f"p:for:{m}")
+            for m in self.service.config.allow_durations
+        ]
+        rows = [
+            [_button(self.t("btn_refresh"), "p:refresh")],
+            [_button(self.t("btn_allow"), "p:allow"), _button(self.t("btn_block"), "p:block")],
+            *[durations[i : i + 3] for i in range(0, len(durations), 3)],
+            [_button(self.t("btn_settings"), "p:settings")],
+        ]
+        return "\n".join(lines), InlineKeyboardMarkup(inline_keyboard=rows)
+
+    def render_settings(self) -> tuple[str, InlineKeyboardMarkup]:
+        status = self.service.tv_status
+        if status in (TvStatus.ON, TvStatus.OFF, TvStatus.UNREACHABLE):
+            name = self.service.tv_name
+            tv = self.t("settings_tv_paired_name", name=html.escape(name)) if name else self.t("settings_tv_paired")
+        else:
+            tv = self._tv_text()
+        lines = [
+            self.t("settings_title"),
+            "",
+            f"<b>{self.t('label_schedule')}:</b> {self._schedule_text(self.service.schedule)}",
+            f"<b>{self.t('label_tv')}:</b> {tv}",
+        ]
+        rows = [[_button(self.t("btn_schedule_edit"), "s:edit")]]
+        if self.service.schedule is not None:
+            rows.append([_button(self.t("btn_schedule_clear"), "s:clear")])
+        rows.append([_button(self.t("btn_pair"), "pair:start")])
+        rows.append([_button(self.t("btn_back"), "p:back")])
+        return "\n".join(lines), InlineKeyboardMarkup(inline_keyboard=rows)
+
+    def render(self, chat_id: int) -> tuple[str, InlineKeyboardMarkup]:
+        if self._views.get(chat_id) == VIEW_SETTINGS:
+            return self.render_settings()
+        return self.render_main()
+
+    # =============================================================== panels
+
+    async def show_panel(self, chat_id: int) -> None:
+        """Send a fresh panel, pin it and remove the previous one."""
+        self._views[chat_id] = VIEW_MAIN
+        text, markup = self.render(chat_id)
+        message = await self.bot.send_message(chat_id, text, reply_markup=markup)
+        old = self.service.state.panels.get(chat_id)
+        self.service.set_panel(chat_id, message.message_id)
+        with contextlib.suppress(TelegramAPIError):
+            await self.bot.pin_chat_message(chat_id, message.message_id, disable_notification=True)
+        if old is not None and old != message.message_id:
+            with contextlib.suppress(TelegramAPIError):
+                await self.bot.unpin_chat_message(chat_id, message_id=old)
+            try:
+                await self.bot.delete_message(chat_id, old)
+            except TelegramAPIError:
+                # Too old to delete: at least remove its buttons.
+                with contextlib.suppress(TelegramAPIError):
+                    await self.bot.edit_message_reply_markup(chat_id=chat_id, message_id=old, reply_markup=None)
+
+    async def update_panels(self) -> None:
+        async with self._update_lock:
+            for chat_id, message_id in list(self.service.state.panels.items()):
+                await self._edit_panel(chat_id, message_id)
+
+    async def _edit_panel(self, chat_id: int, message_id: int) -> None:
+        text, markup = self.render(chat_id)
+        try:
+            await self.bot.edit_message_text(text=text, chat_id=chat_id, message_id=message_id, reply_markup=markup)
+        except TelegramBadRequest as exc:
+            if "not modified" in exc.message:
+                return
+            if "not found" in exc.message or "can't be edited" in exc.message:
+                self.service.drop_panel(chat_id)
+                return
+            LOGGER.warning("Cannot update panel in chat %s: %s", chat_id, exc.message)
+        except TelegramForbiddenError:
+            self.service.drop_panel(chat_id)
+
+    async def _refresh_from(self, callback: CallbackQuery) -> None:
+        """Re-render the panel the button was pressed on, then the pinned panels."""
+        message = callback.message
+        if isinstance(message, Message) and self.service.state.panels.get(message.chat.id) != message.message_id:
+            await self._edit_panel(message.chat.id, message.message_id)
+        await self.update_panels()
+
+    # ======================================================= input dialogs
+
+    async def _track(self, state: FSMContext, *message_ids: int) -> None:
+        data = await state.get_data()
+        await state.update_data(msgs=[*data.get("msgs", []), *message_ids])
+
+    async def _finish_dialog(self, chat_id: int, state: FSMContext) -> None:
+        """Delete all intermediate messages of the current dialog and reset it."""
+        if await state.get_state() in (PairingInput.code.state, PairingInput.confirm.state):
+            self.service.tv.cancel_pairing()
+        task = self._pairing_timeouts.pop(chat_id, None)
+        if task is not None and task is not asyncio.current_task():
+            task.cancel()
+        data = await state.get_data()
+        await state.clear()
+        for message_id in data.get("msgs", []):
+            with contextlib.suppress(TelegramAPIError):
+                await self.bot.delete_message(chat_id, message_id)
+
+    async def _send_tracked(
+        self, state: FSMContext, chat_id: int, text: str, markup: InlineKeyboardMarkup | None = None
+    ) -> Message:
+        message = await self.bot.send_message(chat_id, text, reply_markup=markup)
+        await self._track(state, message.message_id)
+        return message
+
+    async def _send_dismissible(self, chat_id: int, text: str) -> None:
+        markup = InlineKeyboardMarkup(inline_keyboard=[[_button(self.t("btn_ok"), "dismiss")]])
+        await self.bot.send_message(chat_id, text, reply_markup=markup)
+
+    def _cancel_markup(self) -> InlineKeyboardMarkup:
+        return InlineKeyboardMarkup(inline_keyboard=[[_button(self.t("btn_cancel"), "in:cancel")]])
+
+    # ============================================================= handlers
+
+    async def _on_pinned_notice(self, message: Message) -> None:
+        with contextlib.suppress(TelegramAPIError):
+            await message.delete()
+
+    async def _on_menu(self, message: Message, state: FSMContext) -> None:
+        await self._finish_dialog(message.chat.id, state)
+        with contextlib.suppress(TelegramAPIError):
+            await message.delete()
+        await self.show_panel(message.chat.id)
+
+    async def _on_stray_message(self, message: Message, state: FSMContext) -> None:
+        await self._track(state, message.message_id)
+
+    async def _cb_refresh(self, callback: CallbackQuery) -> None:
+        await self._refresh_from(callback)
+        await callback.answer(self.t("toast_refreshed"))
+
+    async def _cb_allow(self, callback: CallbackQuery) -> None:
+        self.service.allow_always()
+        await callback.answer(self.t("toast_allowed_always"))
+        await self._refresh_from(callback)
+
+    async def _cb_allow_for(self, callback: CallbackQuery) -> None:
+        assert callback.data is not None
+        minutes = int(callback.data.rsplit(":", 1)[1])
+        until = self.service.allow_for(minutes)
+        await callback.answer(self.t("toast_allowed_until", until=self._when(until)))
+        await self._refresh_from(callback)
+
+    async def _cb_block(self, callback: CallbackQuery) -> None:
+        result = await self.service.block()
+        until = self._when(result.until) if result.until else ""
+        key = {
+            BlockOutcome.TURNED_OFF: "toast_blocked_turned_off",
+            BlockOutcome.BLOCKED: "toast_blocked",
+            BlockOutcome.FAILED: "toast_blocked_failed",
+            BlockOutcome.SCHEDULE_ALLOWED: "toast_schedule_allowed",
+            BlockOutcome.NO_SCHEDULE: "toast_no_schedule",
+        }[result.outcome]
+        await callback.answer(self.t(key, until=until), show_alert=result.outcome is BlockOutcome.FAILED)
+        await self._refresh_from(callback)
+
+    async def _cb_settings(self, callback: CallbackQuery) -> None:
+        await self._switch_view(callback, VIEW_SETTINGS)
+
+    async def _cb_back(self, callback: CallbackQuery) -> None:
+        await self._switch_view(callback, VIEW_MAIN)
+
+    async def _switch_view(self, callback: CallbackQuery, view: str) -> None:
+        message = callback.message
+        if isinstance(message, Message):
+            self._views[message.chat.id] = view
+            await self._edit_panel(message.chat.id, message.message_id)
+        await callback.answer()
+
+    # ------------------------------------------------------------ schedule
+
+    async def _cb_schedule_edit(self, callback: CallbackQuery, state: FSMContext) -> None:
+        chat_id = callback.from_user.id
+        await self._finish_dialog(chat_id, state)
+        await state.set_state(ScheduleInput.waiting)
+        current = self._schedule_text(self.service.schedule)
+        await self._send_tracked(state, chat_id, self.t("schedule_prompt", current=current), self._cancel_markup())
+        await callback.answer()
+
+    async def _on_schedule_text(self, message: Message, state: FSMContext) -> None:
+        await self._track(state, message.message_id)
+        try:
+            window = parse_window(message.text or "")
+        except ScheduleParseError as exc:
+            error = self.t(f"schedule_error_{exc.code}", token=html.escape(exc.detail))
+            await self._send_tracked(
+                state, message.chat.id, f"{error}\n{self.t('schedule_error_hint')}", self._cancel_markup()
+            )
+            return
+        await state.update_data(window=window.to_dict())
+        key = "schedule_confirm_overnight" if window.crosses_midnight else "schedule_confirm"
+        text = self.t(key, start=format_time(window.start), end=format_time(window.end))
+        markup = InlineKeyboardMarkup(
+            inline_keyboard=[[_button(self.t("btn_save"), "s:save"), _button(self.t("btn_cancel"), "in:cancel")]]
+        )
+        await self._send_tracked(state, message.chat.id, text, markup)
+
+    async def _cb_schedule_save(self, callback: CallbackQuery, state: FSMContext) -> None:
+        data = await state.get_data()
+        if "window" not in data:
+            await callback.answer()
+            return
+        window = TimeWindow.from_dict(data["window"])
+        self.service.set_schedule(window)
+        await self._finish_dialog(callback.from_user.id, state)
+        await callback.answer(self.t("toast_schedule_saved", window=window.format()))
+        await self.update_panels()
+
+    async def _cb_schedule_clear(self, callback: CallbackQuery) -> None:
+        self.service.clear_schedule()
+        await callback.answer(self.t("toast_schedule_removed"))
+        await self._refresh_from(callback)
+
+    # ------------------------------------------------------------- pairing
+
+    async def _cb_pair_start(self, callback: CallbackQuery, state: FSMContext) -> None:
+        chat_id = callback.from_user.id
+        if self.service.tv.pairing_active:
+            await callback.answer(self.t("toast_pairing_busy"), show_alert=True)
+            return
+        await self._finish_dialog(chat_id, state)
+        await state.set_state(PairingInput.confirm)
+        markup = InlineKeyboardMarkup(
+            inline_keyboard=[[_button(self.t("btn_yes"), "pair:yes"), _button(self.t("btn_no"), "in:cancel")]]
+        )
+        await self._send_tracked(state, chat_id, self.t("pair_confirm"), markup)
+        await callback.answer()
+
+    async def _cb_pair_yes(self, callback: CallbackQuery, state: FSMContext) -> None:
+        chat_id = callback.from_user.id
+        if self.service.tv.pairing_active:
+            await callback.answer(self.t("toast_pairing_busy"), show_alert=True)
+            return
+        await callback.answer()
+        message = callback.message
+        if isinstance(message, Message):
+            with contextlib.suppress(TelegramAPIError):
+                await message.edit_text(self.t("pair_connecting"))
+        await self.update_panels()
+        if not await self._start_pairing(chat_id, state):
+            return
+        await state.set_state(PairingInput.code)
+        await self._send_tracked(state, chat_id, self.t("pair_prompt"), self._cancel_markup())
+        self._pairing_timeouts[chat_id] = asyncio.create_task(self._pairing_timeout(chat_id))
+
+    async def _start_pairing(self, chat_id: int, state: FSMContext) -> bool:
+        try:
+            await self.service.tv.start_pairing()
+        except (CannotConnect, ConnectionClosed, OSError) as exc:
+            LOGGER.info("Pairing could not start: %r", exc)
+            await self._finish_dialog(chat_id, state)
+            await self._send_dismissible(chat_id, self.t("pair_unreachable"))
+            await self.update_panels()
+            return False
+        return True
+
+    async def _on_pairing_code(self, message: Message, state: FSMContext) -> None:
+        chat_id = message.chat.id
+        await self._track(state, message.message_id)
+        code = re.sub(r"\s", "", message.text or "").upper()
+        if not _PAIRING_CODE_RE.match(code):
+            await self._send_tracked(state, chat_id, self.t("pair_error_format"), self._cancel_markup())
+            return
+        try:
+            await self.service.tv.finish_pairing(code)
+        except InvalidAuth:
+            await self._send_tracked(state, chat_id, self.t("pair_error_wrong"), self._cancel_markup())
+            return
+        except ConnectionClosed:
+            if await self._start_pairing(chat_id, state):
+                await self._send_tracked(state, chat_id, self.t("pair_restarted"), self._cancel_markup())
+            return
+        await self._finish_dialog(chat_id, state)
+        await self._clear_alerts()
+        await self.update_panels()
+
+    async def _pairing_timeout(self, chat_id: int) -> None:
+        await asyncio.sleep(PAIRING_CODE_TIMEOUT)
+        state = self.dp.fsm.get_context(self.bot, chat_id=chat_id, user_id=chat_id)
+        if await state.get_state() != PairingInput.code.state:
+            return
+        await self._finish_dialog(chat_id, state)
+        await self._send_dismissible(chat_id, self.t("pair_timeout"))
+        await self.update_panels()
+
+    async def _alert_pairing_lost(self) -> None:
+        markup = InlineKeyboardMarkup(inline_keyboard=[[_button(self.t("btn_pair"), "pair:start")]])
+        for user_id in self.service.config.allowed_users:
+            try:
+                message = await self.bot.send_message(user_id, self.t("pair_lost_alert"), reply_markup=markup)
+            except TelegramAPIError as exc:
+                LOGGER.warning("Cannot notify user %s: %s", user_id, exc)
+                continue
+            self._alerts.setdefault(user_id, []).append(message.message_id)
+
+    async def _clear_alerts(self) -> None:
+        alerts, self._alerts = self._alerts, {}
+        for chat_id, message_ids in alerts.items():
+            for message_id in message_ids:
+                with contextlib.suppress(TelegramAPIError):
+                    await self.bot.delete_message(chat_id, message_id)
+
+    # -------------------------------------------------------------- common
+
+    async def _cb_cancel(self, callback: CallbackQuery, state: FSMContext) -> None:
+        await self._finish_dialog(callback.from_user.id, state)
+        if isinstance(callback.message, Message):  # e.g. a prompt left over from before a restart
+            with contextlib.suppress(TelegramAPIError):
+                await callback.message.delete()
+        await callback.answer()
+        await self.update_panels()
+
+    async def _cb_dismiss(self, callback: CallbackQuery) -> None:
+        if isinstance(callback.message, Message):
+            with contextlib.suppress(TelegramAPIError):
+                await callback.message.delete()
+        await callback.answer()
+
+    async def _cb_expired(self, callback: CallbackQuery) -> None:
+        if isinstance(callback.message, Message):
+            with contextlib.suppress(TelegramAPIError):
+                await callback.message.delete()
+        await callback.answer()

@@ -1,0 +1,35 @@
+[Unit]
+Description=TV Parental Control (Telegram bot)
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+User=tvpc
+Group=tvpc
+WorkingDirectory=/opt/tv-parental-control
+# Default data location; a DATA_DIR line in .env overrides it.
+Environment=DATA_DIR=/var/lib/tv-parental-control
+EnvironmentFile=/opt/tv-parental-control/.env
+ExecStart=/opt/tv-parental-control/.venv/bin/tv-parental-control
+Restart=always
+RestartSec=5
+
+# Creates /var/lib/tv-parental-control owned by the service user
+StateDirectory=tv-parental-control
+StateDirectoryMode=0700
+
+# Hardening
+NoNewPrivileges=yes
+ProtectSystem=strict
+ProtectHome=yes
+PrivateTmp=yes
+PrivateDevices=yes
+ProtectKernelTunables=yes
+ProtectKernelModules=yes
+ProtectControlGroups=yes
+RestrictSUIDSGID=yes
+LockPersonality=yes
+
+[Install]
+WantedBy=multi-user.target
