@@ -8,7 +8,8 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
-SUPPORTED_LANGUAGES = ("en", "uk", "de")
+SUPPORTED_LANGUAGES = ("en", "uk", "de", "es", "fr", "pt-BR", "it", "pl", "nl", "ro", "el")
+_LANGUAGES_BY_LOWER = {code.lower(): code for code in SUPPORTED_LANGUAGES}
 
 _DURATION_RE = re.compile(r"^(?:(?P<h>\d+)h)?(?:(?P<m>\d+)m)?$")
 
@@ -104,9 +105,10 @@ def load_config(env: dict[str, str] | None = None) -> Config:
 
     host = _required(env, "TV_HOST")
 
-    language = env.get("LANGUAGE", "").strip().lower() or "en"
-    if language not in SUPPORTED_LANGUAGES:
-        raise ConfigError(f"LANGUAGE must be one of {', '.join(SUPPORTED_LANGUAGES)}, got {language!r}")
+    language_raw = env.get("LANGUAGE", "").strip() or "en"
+    language = _LANGUAGES_BY_LOWER.get(language_raw.lower().replace("_", "-"))
+    if language is None:
+        raise ConfigError(f"LANGUAGE must be one of {', '.join(SUPPORTED_LANGUAGES)}, got {language_raw!r}")
 
     tz_name = env.get("TIMEZONE", "").strip() or "Europe/Berlin"
     try:

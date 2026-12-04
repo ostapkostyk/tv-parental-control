@@ -35,7 +35,7 @@ def test_required(missing: str) -> None:
 @pytest.mark.parametrize(
     ("override", "match"),
     [
-        ({"LANGUAGE": "fr"}, "LANGUAGE"),
+        ({"LANGUAGE": "xx"}, "LANGUAGE"),
         ({"TIMEZONE": "Mars/Base"}, "TIMEZONE"),
         ({"TELEGRAM_ALLOWED_USERS": "abc"}, "TELEGRAM_ALLOWED_USERS"),
         ({"ALLOW_DURATIONS": "10x"}, "duration"),
@@ -45,6 +45,13 @@ def test_required(missing: str) -> None:
 def test_invalid(override: dict[str, str], match: str) -> None:
     with pytest.raises(ConfigError, match=match):
         load_config({**BASE_ENV, **override})
+
+
+@pytest.mark.parametrize(
+    ("raw", "language"), [("pt-BR", "pt-BR"), ("pt-br", "pt-BR"), ("PT_BR", "pt-BR"), ("FR", "fr")]
+)
+def test_language_codes_are_case_insensitive(raw: str, language: str) -> None:
+    assert load_config({**BASE_ENV, "LANGUAGE": raw}).language == language
 
 
 @pytest.mark.parametrize(("text", "minutes"), [("30m", 30), ("1h", 60), ("1h30m", 90), ("90", 90), (" 2H ", 120)])

@@ -172,7 +172,7 @@ sudo .venv/bin/pip install .
 /opt/tv-parental-control/.venv/bin/python -c "import tv_parental_control as m; print(m.__version__)"
 ```
 
-prints a version number such as `1.0.0`.
+prints a version number such as `1.1.0`.
 
 **Troubleshooting:**
 - `useradd: user 'tvpc' already exists` — fine, continue.
@@ -199,7 +199,7 @@ setting, delete the `# ` at the start of the line and replace the example value.
 | `TELEGRAM_BOT_TOKEN=` | the token from step 4 (the user types/pastes it into the file, not into the chat) |
 | `TELEGRAM_ALLOWED_USERS=` | the IDs from step 5, comma-separated, no spaces needed |
 | `TV_HOST=` | the TV's IP from step 2 |
-| `LANGUAGE=` | `en`, `uk` (Ukrainian) or `de` (German) — the bot's language |
+| `LANGUAGE=` | the bot's language: `en`, `uk` (Ukrainian), `de` (German), `es` (Spanish), `fr` (French), `pt-BR` (Portuguese, Brazil), `it` (Italian), `pl` (Polish), `nl` (Dutch), `ro` (Romanian), `el` (Greek) |
 | `TIMEZONE=` | the user's time zone, e.g. `Europe/Berlin`, `Europe/Kyiv`, `America/New_York` |
 | `ALLOW_DURATIONS=` | optional, buttons for extra time, e.g. `30m,1h,2h` |
 

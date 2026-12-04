@@ -130,7 +130,7 @@ class ControlBot:
             return self.t("when_today", time=clock)
         if local.date() == today + timedelta(days=1):
             return self.t("when_tomorrow", time=clock)
-        return self.t("when_date", date=local.strftime("%d.%m"), time=clock)
+        return self.t("when_date", date=local.strftime(self.t("date_format")), time=clock)
 
     def _window_text(self, window: TimeWindow) -> str:
         if window.crosses_midnight:

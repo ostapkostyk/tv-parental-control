@@ -50,7 +50,8 @@ The connection to Telegram is outgoing only: no port forwarding, no public IP, n
   No commands to type after the first `/start`.
 - **Pairing from the bot** — *Settings → Connect to TV*, enter the code shown on the TV screen.
 - Several parents can use the same bot; everyone else is ignored.
-- Bot languages: **English**, **Ukrainian**, **German** (chosen in the configuration).
+- Bot languages: English, Ukrainian, German, Spanish, French, Portuguese (Brazil), Italian, Polish, Dutch,
+  Romanian and Greek (chosen in the configuration).
 
 ## Limitations
 
@@ -142,7 +143,7 @@ All settings live in `.env` (see [`.env.example`](.env.example)):
 | `TELEGRAM_BOT_TOKEN` | yes | — | Bot token from @BotFather |
 | `TELEGRAM_ALLOWED_USERS` | yes | — | Comma-separated Telegram user IDs allowed to use the bot |
 | `TV_HOST` | yes | — | IP address of the TV |
-| `LANGUAGE` | no | `en` | Bot language: `en`, `uk`, `de` |
+| `LANGUAGE` | no | `en` | Bot language: `en`, `uk`, `de`, `es`, `fr`, `pt-BR`, `it`, `pl`, `nl`, `ro`, `el` |
 | `TIMEZONE` | no | `Europe/Berlin` | Time zone of the schedule |
 | `ALLOW_DURATIONS` | no | `30m,1h,2h` | "Allow for …" buttons, up to 6 (`30m`, `1h`, `1h30m`) |
 | `DATA_DIR` | no | `./data` (`/var/lib/tv-parental-control` with systemd) | State and pairing certificate |
@@ -236,6 +237,8 @@ ruff check . && ruff format --check .
 ```
 
 Translations live in `src/tv_parental_control/locales/*.json` — corrections and new languages are welcome.
+The Spanish, French, Portuguese, Italian, Polish, Dutch, Romanian and Greek texts have not been reviewed
+by native speakers yet.
 
 ## License
 

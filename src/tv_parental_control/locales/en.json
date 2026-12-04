@@ -25,6 +25,7 @@
   "when_today": "{time}",
   "when_tomorrow": "tomorrow {time}",
   "when_date": "{date} {time}",
+  "date_format": "%d.%m",
 
   "tv_on": "🟢 on",
   "tv_off": "⚫ off",

@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "tv-parental-control"
-version = "1.0.0"
+version = "1.1.0"
 description = "Telegram bot that enforces a TV schedule for kids on Google TV / Android TV over the local network."
 readme = "README.md"
 license = "GPL-3.0-or-later"
