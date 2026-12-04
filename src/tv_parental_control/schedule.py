@@ -41,22 +41,6 @@ class TimeWindow:
             return moment >= self.start or moment < self.end
         return self.start <= moment < self.end
 
-    def next_boundary(self, now: datetime) -> tuple[datetime, bool]:
-        """Return the next moment after ``now`` when the window opens or closes.
-
-        The boolean is ``True`` if the TV becomes allowed at that moment (window opens).
-        ``now`` must be timezone-aware; the result uses the same timezone.
-        """
-        tz = now.tzinfo
-        assert tz is not None, "now must be timezone-aware"
-        candidates: list[tuple[datetime, bool]] = []
-        for offset in range(3):
-            day = now.date() + timedelta(days=offset)
-            candidates.append((_at(day, self.start, tz), True))
-            candidates.append((_at(day, self.end, tz), False))
-        future = [c for c in candidates if c[0] > now]
-        return min(future, key=lambda c: c[0])
-
     def format(self) -> str:
         return f"{format_time(self.start)}–{format_time(self.end)}"
 
@@ -66,6 +50,74 @@ class TimeWindow:
     @classmethod
     def from_dict(cls, data: dict[str, str]) -> TimeWindow:
         return cls(time.fromisoformat(data["start"]), time.fromisoformat(data["end"]))
+
+
+SLOT_COUNT = 3
+
+
+@dataclass(frozen=True)
+class Schedule:
+    """Up to :data:`SLOT_COUNT` allowed windows, kept as entered (slot numbers stay stable).
+
+    The TV is allowed when the current time is inside *any* window, so overlapping and
+    adjacent windows behave like one merged window.
+    """
+
+    slots: tuple[TimeWindow | None, ...] = (None,) * SLOT_COUNT
+
+    def __post_init__(self) -> None:
+        if len(self.slots) != SLOT_COUNT:
+            raise ValueError(f"Schedule needs exactly {SLOT_COUNT} slots")
+
+    @property
+    def windows(self) -> list[TimeWindow]:
+        return [w for w in self.slots if w is not None]
+
+    @property
+    def is_empty(self) -> bool:
+        return not self.windows
+
+    def with_slot(self, index: int, window: TimeWindow | None) -> Schedule:
+        slots = list(self.slots)
+        slots[index] = window
+        return Schedule(tuple(slots))
+
+    def contains(self, moment: time) -> bool:
+        return any(w.contains(moment) for w in self.windows)
+
+    def next_change(self, now: datetime) -> tuple[datetime, bool] | None:
+        """Return the next moment after ``now`` when the merged schedule opens or closes.
+
+        The boolean is ``True`` if the TV becomes allowed. ``None`` if nothing ever changes
+        (no windows, or the windows together cover the whole day).
+        """
+        tz = now.tzinfo
+        assert tz is not None, "now must be timezone-aware"
+        current = self.contains(now.timetz())
+        candidates = sorted(
+            {
+                _at(now.date() + timedelta(days=offset), moment, tz)
+                for offset in range(3)
+                for window in self.windows
+                for moment in (window.start, window.end)
+            }
+        )
+        for candidate in candidates:
+            if candidate <= now:
+                continue
+            state = self.contains(candidate.timetz())
+            if state != current:
+                return candidate, state
+        return None
+
+    def to_list(self) -> list[dict[str, str] | None]:
+        return [w.to_dict() if w else None for w in self.slots]
+
+    @classmethod
+    def from_list(cls, data: list[dict[str, str] | None]) -> Schedule:
+        slots = [TimeWindow.from_dict(item) if item else None for item in data[:SLOT_COUNT]]
+        slots += [None] * (SLOT_COUNT - len(slots))
+        return cls(tuple(slots))
 
 
 def _at(day: date, moment: time, tz: tzinfo) -> datetime:

@@ -172,7 +172,7 @@ sudo .venv/bin/pip install .
 /opt/tv-parental-control/.venv/bin/python -c "import tv_parental_control as m; print(m.__version__)"
 ```
 
-prints a version number such as `0.1.0`.
+prints a version number such as `1.0.0`.
 
 **Troubleshooting:**
 - `useradd: user 'tvpc' already exists` — fine, continue.
@@ -286,16 +286,22 @@ and the main panel shows "TV: 🟢 on".
 
 ## Step 11 — Test blocking and set the real schedule
 
-**Goal:** prove that the TV is switched off when it is not allowed.
+**Goal:** prove that the TV is switched off when it is not allowed, and set the schedule.
 
-1. Keep the TV on. Look at the current time and set a schedule that does **not** include it:
-   **⚙️ Settings → ⏰ Change schedule**, send for example `03:00-04:00`, press **✅ Save**.
-   **Expected:** the TV switches off within a few seconds.
+Explain the four modes first: **🟢 Allow** (allowed always — the mode after installation),
+**🔴 Block** (blocked always), **📅 By schedule** (allowed only inside up to three daily time windows) and
+**⏱ 30 min / 1 h / …** (allowed for a while; afterwards back to the schedule if it was started from
+*By schedule*, otherwise blocked). The README section "Modes" has a diagram.
+
+1. Keep the TV on and press **🔴 Block**. **Expected:** the TV switches off within a few seconds.
 2. Switch the TV on with its remote. **Expected:** it switches off again within about 10 seconds.
-3. Press **⏱ 30 min** (or another duration) in the panel and switch the TV on. **Expected:** it stays on.
-4. Press **🔴 Block**. **Expected:** the TV switches off.
-5. Now set the real schedule, e.g. `15:00-20:00` or `15-20`. To have no schedule (TV always allowed),
-   use **🗑 Remove schedule**.
+3. Press **⏱ 30 min** (or another duration) and switch the TV on. **Expected:** it stays on.
+   The panel says "… then blocked".
+4. Set the real schedule: **⚙️ Settings → ⏰ Schedule → ➕ Set schedule (1)**, send e.g. `15:00-20:00`
+   or `15-20`, press **✅ Save**. Up to three windows can be set; overlapping ones are merged.
+5. Press **📅 By schedule** in the main panel. **Expected:** the panel shows "By schedule: allowed until …"
+   or "By schedule: blocked until …", and the TV is switched off if the current time is outside the windows.
+6. If the user wants no restrictions for now, press **🟢 Allow**.
 
 **Troubleshooting:**
 - The TV does not switch off and the panel says "off or unreachable" while it is on — the server lost

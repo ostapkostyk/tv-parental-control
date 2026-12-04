@@ -42,9 +42,12 @@ def test_all_used_keys_exist() -> None:
     used: set[str] = set()
     for path in SRC.glob("*.py"):
         used |= set(re.findall(rf'"((?:{prefixes})_[a-z_]+)"', path.read_text(encoding="utf-8")))
-    dynamic = {f"mode_{r}" for r in ("always", "temporary", "no_schedule", "schedule_allowed", "schedule_blocked")}
+    dynamic = {f"mode_{r}" for r in ("allowed", "blocked", "schedule_allowed", "schedule_blocked")}
+    dynamic |= {f"toast_blocked_{r}" for r in ("turned_off", "blocked", "failed")}
+    dynamic |= {f"toast_schedule_{r}" for r in ("allowed", "allowed_all_day", "turned_off", "blocked", "failed")}
     dynamic |= {f"schedule_error_{c}" for c in ("unrecognized", "invalid_time", "same")}
-    not_text_keys = {"schedule_allowed", "schedule_blocked", "tv_name", "tv_paired"}  # enum values, state fields
+    not_text_keys = {"schedule_allowed", "schedule_blocked", "tv_name", "tv_paired", "toast_blocked", "toast_schedule"}
+    # ^ enum values, state fields and key prefixes
     assert len(used) > 40
     assert not (used | dynamic) - not_text_keys - set(english)
 
@@ -64,26 +67,42 @@ def make_bot(tmp_path: Path, language: str, now: datetime) -> ControlBot:
     return ControlBot(service, Texts(language))
 
 
+async def _follow(bot: ControlBot) -> None:
+    await bot.service.follow_schedule()
+
+
 @pytest.mark.parametrize("language", SUPPORTED_LANGUAGES)
-def test_render_panels(tmp_path: Path, language: str) -> None:
+async def test_render_panels(tmp_path: Path, language: str) -> None:
     bot = make_bot(tmp_path, language, datetime(2026, 12, 3, 22, 0, tzinfo=TZ))
     text, markup = bot.render_main()
     assert "{" not in text
-    assert len(markup.inline_keyboard) == 5  # refresh, allow/block, 3 + 1 durations, settings
+    assert len(markup.inline_keyboard) == 6  # refresh, allow/block, schedule, 3 + 1 durations, settings
 
-    bot.service.set_schedule(TimeWindow(time(15), time(20)))
+    bot.service.set_window(0, TimeWindow(time(15), time(20)))
+    bot.service.set_window(2, TimeWindow(time(21), time(22)))
+    await _follow(bot)
     text, _ = bot.render_main()
-    assert "15:00" in text  # blocked until tomorrow 15:00
-    text, markup = bot.render_settings()
-    assert "15:00–20:00" in text
-    assert any(b.callback_data == "s:clear" for row in markup.inline_keyboard for b in row)
+    assert "15:00" in text
+    for render in (bot.render_settings, bot.render_schedule, bot.render_remove):
+        text, markup = render()
+        assert "{" not in text
+    _, markup = bot.render_schedule()
+    data = [b.callback_data for row in markup.inline_keyboard for b in row]
+    assert data == ["s:edit:0", "s:edit:1", "s:edit:2", "v:remove", "v:settings"]
+    _, markup = bot.render_remove()
+    data = [b.callback_data for row in markup.inline_keyboard for b in row]
+    assert data == ["s:rm:0", "s:rm:2", "s:rm:all", "v:schedule"]
 
 
-def test_render_english_texts(tmp_path: Path) -> None:
+async def test_render_english_texts(tmp_path: Path) -> None:
     bot = make_bot(tmp_path, "en", datetime(2026, 12, 3, 22, 0, tzinfo=TZ))
-    bot.service.set_schedule(TimeWindow(time(15), time(20)))
     text, markup = bot.render_main()
-    assert "🔴 Blocked by schedule until tomorrow 15:00" in text
+    assert "🟢 Allowed always" in text
+    assert "Next change" not in text
+    bot.service.set_window(0, TimeWindow(time(15), time(20)))
+    await _follow(bot)
+    text, markup = bot.render_main()
+    assert "🔴 By schedule: blocked until tomorrow 15:00" in text
     assert "tomorrow 15:00 → allowed" in text
     assert "not connected" in text
     labels = [b.text for row in markup.inline_keyboard for b in row]
@@ -94,10 +113,23 @@ def test_render_english_texts(tmp_path: Path) -> None:
     assert "🟢 Allowed until 23:00, then by schedule" in text
     assert "23:00 → blocked" in text
 
-
-def test_render_ukrainian_overnight(tmp_path: Path) -> None:
-    bot = make_bot(tmp_path, "uk", datetime(2026, 12, 3, 21, 0, tzinfo=TZ))
-    bot.service.set_schedule(TimeWindow(time(20), time(1)))
+    await bot.service.block()
+    bot.service.allow_for(60)
     text, _ = bot.render_main()
-    assert "Дозволено за розкладом до завтра 01:00" in text
-    assert "(до наступного дня)" in text
+    assert "🟢 Allowed until 23:00, then blocked" in text
+
+    _, markup = bot.render_schedule()
+    labels = [b.text for row in markup.inline_keyboard for b in row]
+    assert labels[:3] == ["✏️ Change schedule (1)", "➕ Set schedule (2)", "➕ Set schedule (3)"]
+    _, markup = bot.render_remove()
+    labels = [b.text for row in markup.inline_keyboard for b in row]
+    assert labels == ["Remove (1) 15:00\u201320:00", "⬅️ Back"]  # no "Remove all" for one window
+
+
+async def test_render_ukrainian_overnight(tmp_path: Path) -> None:
+    bot = make_bot(tmp_path, "uk", datetime(2026, 12, 3, 21, 0, tzinfo=TZ))
+    bot.service.set_window(0, TimeWindow(time(20), time(1)))
+    await _follow(bot)
+    text, _ = bot.render_main()
+    assert "За розкладом: дозволено до завтра 01:00" in text
+    assert "20:00\u201301:00 (до наступного дня)" in text

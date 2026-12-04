@@ -4,7 +4,6 @@ from __future__ import annotations
 
 import asyncio
 import contextlib
-import enum
 import logging
 from collections.abc import Awaitable, Callable
 from dataclasses import dataclass
@@ -12,31 +11,26 @@ from datetime import datetime
 
 from . import policy as pol
 from .config import Config
-from .policy import Decision, Reason
-from .schedule import TimeWindow
+from .policy import Decision
+from .schedule import Schedule, TimeWindow
 from .state import StateStore
 from .tv import EnforceResult, RemoteFactory, TvController, TvStatus
 
 LOGGER = logging.getLogger(__name__)
 
 TICK_SECONDS = 1.0
-# How long the Block button waits for the TV to switch off before answering
+# How long Block / By schedule wait for the TV to switch off before answering
 # (Telegram expects a quick answer to a button press; enforcement continues in the background).
 BLOCK_WAIT_SECONDS = 6.0
 
 
-class BlockOutcome(enum.StrEnum):
-    TURNED_OFF = "turned_off"  # TV was on and has been switched off
-    BLOCKED = "blocked"  # blocked now; TV was already off or unreachable
-    FAILED = "failed"  # TV is on and did not switch off yet (enforcement keeps retrying)
-    SCHEDULE_ALLOWED = "schedule_allowed"  # back to schedule, but the schedule allows TV now
-    NO_SCHEDULE = "no_schedule"  # back to schedule, but no schedule is set
-
-
 @dataclass(frozen=True)
-class BlockResult:
-    outcome: BlockOutcome
-    until: datetime | None = None
+class SwitchResult:
+    """Result of a button that may switch the TV off (Block, By schedule)."""
+
+    decision: Decision
+    # None if the TV is allowed now; otherwise what happened to the TV.
+    enforce: EnforceResult | None = None
 
 
 class Service:
@@ -77,7 +71,7 @@ class Service:
         return self._clock()
 
     @property
-    def schedule(self) -> TimeWindow | None:
+    def schedule(self) -> Schedule:
         return self.state.policy.schedule
 
     def decision(self) -> Decision:
@@ -100,38 +94,40 @@ class Service:
         pol.allow_always(self.state.policy)
         self._after_change()
 
-    def allow_for(self, minutes: int) -> datetime:
+    def allow_for(self, minutes: int) -> Decision:
         pol.allow_for(self.state.policy, self.now(), minutes)
         self._after_change()
-        assert self.state.policy.temp_until is not None
-        return self.state.policy.temp_until
+        return self.decision()
 
-    async def block(self) -> BlockResult:
-        """Return to the schedule and switch the TV off if the schedule does not allow it now."""
-        pol.back_to_schedule(self.state.policy)
+    async def block(self) -> SwitchResult:
+        """Block always and switch the TV off if it is on."""
+        pol.block_always(self.state.policy)
         self._after_change()
+        return await self._switch_result()
+
+    async def follow_schedule(self) -> SwitchResult:
+        """Follow the schedule (it must have windows); switch the TV off if it is blocked now."""
+        pol.follow_schedule(self.state.policy)
+        self._after_change()
+        return await self._switch_result()
+
+    async def _switch_result(self) -> SwitchResult:
         decision = self.decision()
-        if decision.reason is Reason.NO_SCHEDULE:
-            return BlockResult(BlockOutcome.NO_SCHEDULE)
         if decision.allowed:
-            return BlockResult(BlockOutcome.SCHEDULE_ALLOWED, decision.until)
+            return SwitchResult(decision)
         try:
             result = await asyncio.wait_for(asyncio.shield(self.tv.enforce_now()), BLOCK_WAIT_SECONDS)
         except TimeoutError:
             result = EnforceResult.FAILED
-        outcome = {
-            EnforceResult.TURNED_OFF: BlockOutcome.TURNED_OFF,
-            EnforceResult.ALREADY_OFF: BlockOutcome.BLOCKED,
-            EnforceResult.FAILED: BlockOutcome.FAILED,
-        }[result]
-        return BlockResult(outcome, decision.until)
+        return SwitchResult(decision, result)
 
-    def set_schedule(self, window: TimeWindow) -> None:
-        self.state.policy.schedule = window
+    def set_window(self, index: int, window: TimeWindow) -> None:
+        pol.set_window(self.state.policy, index, window)
         self._after_change()
 
-    def clear_schedule(self) -> None:
-        self.state.policy.schedule = None
+    def remove_window(self, index: int | None) -> None:
+        """Remove window ``index`` or all windows (``None``)."""
+        pol.remove_window(self.state.policy, index)
         self._after_change()
 
     # -------------------------------------------------------------- panels

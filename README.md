@@ -40,12 +40,12 @@ The connection to Telegram is outgoing only: no port forwarding, no public IP, n
 
 ## Features
 
-- **Daily schedule** — one allowed time window for all days, e.g. `15:00-20:00`; windows over midnight
-  (`20:00-01:00`) are supported. Without a schedule the TV is allowed all day.
-- **Allow for 30 min / 1 h / 2 h** — temporary extra time; afterwards the schedule applies again.
-  The durations are configurable.
-- **Allow** — the TV stays allowed regardless of the schedule until you press **Block**.
-- **Block** — returns to the schedule and switches the TV off right away if the schedule does not allow it.
+- **Four modes**, switched with one tap: **Allowed always**, **Blocked always**, **By schedule** and
+  **Allowed for 30 min / 1 h / 2 h** (temporary). See [Modes](#modes) for how they connect.
+- **Schedule with up to three time windows** for all days, e.g. `15:00-17:00` and `19:00-20:30`.
+  Overlapping or adjacent windows are merged; windows over midnight (`20:00-01:00`) are supported.
+- **Temporary allowance** returns to the schedule if it was started from *By schedule*, otherwise the TV
+  is blocked when the time is up. The durations are configurable.
 - **One pinned control panel** in the chat that updates itself (mode, schedule, next change, TV on/off).
   No commands to type after the first `/start`.
 - **Pairing from the bot** — *Settings → Connect to TV*, enter the code shown on the TV screen.
@@ -130,7 +130,8 @@ Then, in Telegram:
 
 1. Open your bot and press **Start**. The control panel appears and is pinned.
 2. Switch the TV on, open **⚙️ Settings → 🔗 Connect to TV**, and type the code shown on the TV.
-3. **⚙️ Settings → ⏰ Change schedule**, send e.g. `15:00-20:00` or `15-20`.
+3. **⚙️ Settings → ⏰ Schedule → ➕ Set schedule (1)**, send e.g. `15:00-20:00` or `15-20`.
+4. Press **📅 By schedule** in the main panel.
 
 ### Configuration
 
@@ -165,13 +166,50 @@ The pinned panel shows the current mode, the schedule, the next change and wheth
 | Button | What it does |
 |---|---|
 | 🔄 Refresh | Re-reads the state (the panel also updates by itself) |
-| 🟢 Allow | TV allowed until you press Block, schedule ignored |
-| 🔴 Block | Back to the schedule; switches the TV off if the schedule does not allow it now |
-| ⏱ 30 min / 1 h / … | TV allowed for this time from now, then the schedule applies |
-| ⚙️ Settings | Change or remove the schedule, connect to the TV |
+| 🟢 Allow | *Allowed always*: the TV is allowed, the schedule is ignored |
+| 🔴 Block | *Blocked always*: switches the TV off right away and keeps it off |
+| 📅 By schedule | *By schedule*: the TV is allowed only inside the schedule's time windows. If no window is set yet, the bot first asks for window 1 (cancelling changes nothing) |
+| ⏱ 30 min / 1 h / … | *Allowed temporarily* from now. Pressing it again restarts the countdown |
+| ⚙️ Settings | ⏰ Schedule (set, change or remove windows 1–3), 🔗 Connect to TV |
 
 If the panel gets lost (e.g. after clearing the chat history), press **Start** again or use
 **☰ Menu → /menu**.
+
+### Modes
+
+The four buttons on the left work from any mode. Dashed arrows are changes that happen by time.
+
+```mermaid
+flowchart LR
+    subgraph buttons["Buttons — work in any mode"]
+        direction TB
+        bA(["🟢 Allow"])
+        bS(["📅 By schedule"])
+        bT(["⏱ Allow for N"])
+        bB(["🔴 Block"])
+    end
+    A["🟢 Allowed always<br/>initial mode"]
+    subgraph S["📅 By schedule — up to 3 windows, merged"]
+        direction LR
+        SA["🟢 Allowed<br/>inside a window"]
+        SB["🔴 Blocked<br/>outside the windows"]
+        SA -. "window ends" .-> SB
+        SB -. "window starts" .-> SA
+    end
+    T["🟢 Allowed until T<br/>remembers whether it was started from By schedule"]
+    B["🔴 Blocked always<br/>the TV is switched off"]
+    bA --> A
+    bS -- "no windows yet: enter window 1 first" --> S
+    bT -- "pressed again: countdown restarts" --> T
+    bB --> B
+    T -. "T passed, started from By schedule and windows exist" .-> S
+    T -. "T passed, all other cases" .-> B
+    S -- "all windows removed" --> A
+```
+
+- Removing the last window while in *By schedule* switches to *Allowed always*.
+- A temporary allowance started from *Allowed always* or *Blocked always* ends in *Blocked always*:
+  when you give the TV for a limited time, it is blocked when the time is up.
 
 ## Troubleshooting
 

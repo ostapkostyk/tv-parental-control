@@ -14,9 +14,9 @@ from androidtvremote2 import CannotConnect, InvalidAuth
 from tv_parental_control import tv as tv_module
 from tv_parental_control.config import load_config
 from tv_parental_control.schedule import TimeWindow
-from tv_parental_control.service import BlockOutcome, Service
+from tv_parental_control.service import Service
 from tv_parental_control.state import StateStore
-from tv_parental_control.tv import TvStatus
+from tv_parental_control.tv import EnforceResult, TvStatus
 
 TZ = ZoneInfo("Europe/Berlin")
 
@@ -148,7 +148,8 @@ async def test_blocked_tv_is_switched_off_quickly(tmp_path: Path) -> None:
     world = FakeTv()
     clock = Clock(datetime(2026, 12, 3, 22, 0, tzinfo=TZ))
     service = make_service(tmp_path, world, clock)
-    service.set_schedule(TimeWindow(time(15), time(20)))
+    service.set_window(0, TimeWindow(time(15), time(20)))
+    await service.follow_schedule()
     task = asyncio.create_task(service.run())
     try:
         await asyncio.sleep(0.2)  # several connect attempts time out while the TV is offline
@@ -165,7 +166,8 @@ async def test_allowed_tv_stays_on(tmp_path: Path) -> None:
     world = FakeTv()
     clock = Clock(datetime(2026, 12, 3, 16, 0, tzinfo=TZ))
     service = make_service(tmp_path, world, clock)
-    service.set_schedule(TimeWindow(time(15), time(20)))
+    service.set_window(0, TimeWindow(time(15), time(20)))
+    await service.follow_schedule()
     task = asyncio.create_task(service.run())
     try:
         world.press_remote_power()
@@ -183,7 +185,8 @@ async def test_temporary_allowance_then_schedule(tmp_path: Path) -> None:
     world = FakeTv()
     clock = Clock(datetime(2026, 12, 3, 21, 0, tzinfo=TZ))
     service = make_service(tmp_path, world, clock)
-    service.set_schedule(TimeWindow(time(15), time(20)))
+    service.set_window(0, TimeWindow(time(15), time(20)))
+    await service.follow_schedule()
     service.allow_for(30)
     task = asyncio.create_task(service.run())
     try:
@@ -195,26 +198,26 @@ async def test_temporary_allowance_then_schedule(tmp_path: Path) -> None:
         task.cancel()
 
 
-async def test_block_button_outcomes(tmp_path: Path) -> None:
+async def test_block_and_schedule_buttons(tmp_path: Path) -> None:
     world = FakeTv()
     clock = Clock(datetime(2026, 12, 3, 22, 0, tzinfo=TZ))
     service = make_service(tmp_path, world, clock)
-    assert (await service.block()).outcome is BlockOutcome.NO_SCHEDULE
-
-    service.set_schedule(TimeWindow(time(15), time(20)))
-    service.allow_always()
+    service.set_window(0, TimeWindow(time(15), time(20)))
     task = asyncio.create_task(service.run())
     try:
         world.press_remote_power()
-        await wait_for(lambda: service.tv_status is TvStatus.ON)
+        await wait_for(lambda: service.tv_status is TvStatus.ON)  # initial mode: allowed always
         result = await service.block()
-        assert result.outcome is BlockOutcome.TURNED_OFF
-        assert (await service.block()).outcome is BlockOutcome.BLOCKED
+        assert result.enforce is EnforceResult.TURNED_OFF
+        assert (await service.block()).enforce is EnforceResult.ALREADY_OFF
 
         clock.now = datetime(2026, 12, 3, 16, 0, tzinfo=TZ)
-        result = await service.block()
-        assert result.outcome is BlockOutcome.SCHEDULE_ALLOWED
-        assert result.until == datetime(2026, 12, 3, 20, 0, tzinfo=TZ)
+        result = await service.follow_schedule()
+        assert result.enforce is None
+        assert result.decision.until == datetime(2026, 12, 3, 20, 0, tzinfo=TZ)
+
+        service.remove_window(None)  # last window removed in schedule mode -> allowed always
+        assert service.decision().allowed
     finally:
         task.cancel()
 

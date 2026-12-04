@@ -6,7 +6,7 @@ import pytest
 
 from tv_parental_control.config import ConfigError, load_config, parse_duration
 from tv_parental_control.policy import Mode
-from tv_parental_control.schedule import TimeWindow
+from tv_parental_control.schedule import Schedule, TimeWindow
 from tv_parental_control.state import State, StateStore
 
 BASE_ENV = {
@@ -54,12 +54,13 @@ def test_parse_duration(text: str, minutes: int) -> None:
 
 def test_state_roundtrip(tmp_path: Path) -> None:
     store = StateStore(tmp_path / "state.json")
-    assert store.load().policy.mode is Mode.SCHEDULE
+    assert store.load().policy.mode is Mode.ALLOWED
 
     state = State()
+    state.policy.schedule = Schedule((TimeWindow(time(20), time(1)), None, TimeWindow(time(7), time(8))))
     state.policy.mode = Mode.TEMPORARY
     state.policy.temp_until = datetime(2026, 12, 3, 21, 0, tzinfo=ZoneInfo("Europe/Berlin"))
-    state.policy.schedule = TimeWindow(time(20), time(1))
+    state.policy.temp_from_schedule = True
     state.panels = {123456789: 42}
     store.save(state)
 
@@ -68,7 +69,32 @@ def test_state_roundtrip(tmp_path: Path) -> None:
     assert loaded.panels == {123456789: 42}
 
 
+@pytest.mark.parametrize(
+    ("old", "mode", "from_schedule"),
+    [
+        ({"mode": "always", "schedule": {"start": "15:00", "end": "20:00"}}, Mode.ALLOWED, False),
+        ({"mode": "schedule", "schedule": None}, Mode.ALLOWED, False),
+        ({"mode": "schedule", "schedule": {"start": "15:00", "end": "20:00"}}, Mode.SCHEDULE, False),
+        (
+            {
+                "mode": "temporary",
+                "temp_until": "2026-12-03T21:00:00+01:00",
+                "schedule": {"start": "15:00", "end": "20:00"},
+            },
+            Mode.TEMPORARY,
+            True,
+        ),
+    ],
+)
+def test_migrates_version_1_state(old: dict[str, object], mode: Mode, from_schedule: bool) -> None:
+    state = State.from_dict(old)
+    assert state.policy.mode is mode
+    assert state.policy.temp_from_schedule is from_schedule
+    if old["schedule"]:
+        assert state.policy.schedule.slots[0] == TimeWindow(time(15), time(20))
+
+
 def test_corrupt_state_falls_back(tmp_path: Path) -> None:
     path = tmp_path / "state.json"
     path.write_text("{not json", encoding="utf-8")
-    assert StateStore(path).load().policy.mode is Mode.SCHEDULE
+    assert StateStore(path).load().policy.mode is Mode.ALLOWED
